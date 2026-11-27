@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
-import { createFactChecker } from "./content/fact-check";
+import { createFactChecker, type FactChecker } from "./content/fact-check";
 import { createOutreachPlanner } from "./content/outreach";
 import { after, before, test } from "node:test";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type JWTPayload } from "jose";
 import { createTestStore } from "../../scripts/fga-model";
+import { noModelCall } from "../../scripts/no-model-call";
 import { createHandoffAgent } from "./a2a/handoff";
 import { createTaskStore, TaskReviews } from "./a2a/tasks";
 import { createApp } from "./app";
@@ -18,9 +19,10 @@ import { createApi } from "../cli/api";
 import { CliError } from "../cli/config";
 import { runTurn as readTurn } from "../cli/turn";
 import type { MedinfoAgent } from "./medinfo-agent";
-import { ReviewStore, type ReviewItem } from "./reviews";
+import { contentKey, ReviewStore, type ReviewItem } from "./reviews";
 import type { SessionStore } from "./sessions";
 import { testSweep } from "./test-desk";
+import { scriptUser } from "./users";
 
 // Lesson 13. The inbox routes against a real Postgres and a real OpenFGA store made for the test.
 // The tokens are signed by a key the test made, so every reviewer here is a token, not a body field.
@@ -78,19 +80,21 @@ const agent = {
   readThread: async (threadId: string) => ({ messages: [], interrupts: waitsOn.has(threadId) ? [{ value: { kind: "approval", itemId: waitsOn.get(threadId) } }] : [] })
 };
 let reviews: ReviewStore;
+let checker: FactChecker;
 const cliThreads: string[] = [];
 let base = "";
 let close = () => {};
 let dropStore = async () => {};
 const run = crypto.randomUUID().slice(0, 8);
 const ids = { draftA: `draft-${run}-a`, draftA2: `draft-${run}-a2`, eventA: `ae-${run}-a`, draftB: `draft-${run}-b`, draftC: `draft-${run}-c`, stepA: `outreach-${run}-a`, emailA: `email-${run}-a` };
-const threads = { a: `thread-${run}-a`, b: `thread-${run}-b`, c: `thread-${run}-c`, rep: `thread-${run}-rep`, lena: `thread-${run}-lena`, maya: `thread-${run}-maya` };
+const threads = { a: `thread-${run}-a`, b: `thread-${run}-b`, c: `thread-${run}-c`, rep: `thread-${run}-rep`, lena: `thread-${run}-lena`, maya: `thread-${run}-maya`, checkOne: `thread-${run}-check-1`, checkTwo: `thread-${run}-check-2` };
 
 before(async () => {
   await migrate(pool);
   const store = await createTestStore(env.fgaApiUrl, env.fgaApiToken);
   dropStore = async () => void (await store.client.deleteStore());
   reviews = new ReviewStore(pool, () => store.client);
+  checker = createFactChecker({ client: () => store.client, model: noModelCall });
   const tasks = createTaskStore(pool);
   const desk = { agent: agent as unknown as MedinfoAgent, factChecker: createFactChecker({ client: () => store.client }), outreachPlanner: createOutreachPlanner({ client: () => store.client }), reviews, recordDecision: async (item: ReviewItem) => void scored.push(item), a2a: { store: tasks, links: new TaskReviews(pool, tasks), handoff: createHandoffAgent() }, events: { store: new MemoryEventStore(), queue: new InlineQueue(), secrets: {} }, sweep: testSweep() };
   const server = createApp(auth, desk).listen(0, "127.0.0.1");
@@ -242,4 +246,29 @@ test("the CLI asks and reads the inbox with a token, and is refused what the bro
   assert.ok(seen.length > 0 && seen.every((id) => id === ids.draftB), "a pharma_b reviewer sees only pharma_b items");
   await assert.rejects(cli(rivera).decide(ids.draftA, "approved"), new CliError("You cannot decide this item."));
   await assert.rejects(readTurn(cli(rivera).ask(threads.a, "Another question"), () => {}), /waits for a reviewer/);
+});
+
+// Week 2. The email test above submits a fixed id, so it would pass even if the fact-checker made
+// one item per thread. This one runs the fact-checker itself: the same flagged email, checked from
+// two threads, must raise one inbox item with two requests. The flagged sentence is approved in the
+// US only, so no model is called for a suggestion.
+test("the same flagged email checked from two threads raises one inbox item with two requests", async () => {
+  const user = scriptUser("pharma_a", "US", ["sales-rep"]);
+  const sentence = "Start CardioNex at 20mg once daily in adults with HFrEF.";
+  // The id comes from the email's words, so an item left by an earlier run would be reused.
+  await pool.query("DELETE FROM review_items WHERE id = $1", [`email-${contentKey("pharma_a", "DE", sentence)}`]);
+  for (const threadId of [threads.checkOne, threads.checkTwo]) await reviews.createThread(threadId, user);
+
+  const request = { text: sentence, country: "DE" };
+  const first = await checker({ request, user, inbox: reviews, threadId: threads.checkOne });
+  const second = await checker({ request, user, inbox: reviews, threadId: threads.checkTwo });
+
+  assert.equal(first.checks[0].verdict, "NOT_APPROVED_IN_COUNTRY");
+  assert.match(first.report, /REVIEW_REQUIRED/);
+  assert.ok(first.itemId, "a flagged email goes to the inbox");
+  assert.equal(second.itemId, first.itemId, "the second check names the same item");
+  const items = await pool.query("SELECT count(*)::int AS n FROM review_items WHERE id = $1", [first.itemId]);
+  assert.equal(items.rows[0].n, 1);
+  const requests = await pool.query("SELECT thread_id FROM review_requests WHERE item_id = $1 ORDER BY thread_id", [first.itemId]);
+  assert.deepEqual(requests.rows.map((row) => row.thread_id), [threads.checkOne, threads.checkTwo].sort());
 });
